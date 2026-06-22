@@ -677,6 +677,52 @@ def _nous_min_key_ttl_seconds() -> int:
 # read response.choices[0].message.content. This adapter translates those
 # calls to the Codex Responses API so callers don't need any changes.
 
+_AUX_FAST_SERVICE_TIER_ALIASES = {"fast", "on", "priority", "true"}
+_AUX_NORMAL_SERVICE_TIER_ALIASES = {
+    "", "normal", "default", "standard", "off", "none", "false"
+}
+_warned_aux_service_tier_values = set()
+
+
+def _normalize_aux_service_tier(value: Any) -> Optional[str]:
+    """Normalize auxiliary fast/priority config to OpenAI service_tier.
+
+    Returns ``"priority"`` for fast mode and ``None`` for normal/default or
+    invalid values. Invalid values are intentionally omitted rather than
+    forwarded to provider APIs.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "priority" if value else None
+    raw = str(value).strip().lower()
+    if raw in _AUX_FAST_SERVICE_TIER_ALIASES:
+        return "priority"
+    if raw in _AUX_NORMAL_SERVICE_TIER_ALIASES:
+        return None
+    if raw not in _warned_aux_service_tier_values:
+        _warned_aux_service_tier_values.add(raw)
+        logger.warning(
+            "Auxiliary service_tier value %r is not recognized; omitting",
+            value,
+        )
+    return None
+
+
+def _aux_service_tier_for_model(model: Optional[str], raw_value: Any) -> Optional[str]:
+    """Return the top-level service_tier kwarg for a model, if supported."""
+    if _normalize_aux_service_tier(raw_value) != "priority":
+        return None
+    try:
+        from hermes_cli.models import resolve_fast_mode_overrides
+        overrides = resolve_fast_mode_overrides(model)
+    except Exception:
+        overrides = None
+    if not isinstance(overrides, dict):
+        return None
+    service_tier = overrides.get("service_tier")
+    return service_tier if service_tier == "priority" else None
+
 
 class _CodexCompletionsAdapter:
     """Drop-in shim that accepts chat.completions.create() kwargs and
@@ -742,6 +788,13 @@ class _CodexCompletionsAdapter:
         # same behavior as the main agent's Codex transport.
         extra_body = kwargs.get("extra_body") or {}
         if isinstance(extra_body, dict):
+            raw_service_tier = kwargs.get("service_tier")
+            if raw_service_tier is None:
+                raw_service_tier = extra_body.get("service_tier")
+            service_tier = _aux_service_tier_for_model(model, raw_service_tier)
+            if service_tier:
+                resp_kwargs["service_tier"] = service_tier
+
             reasoning_cfg = extra_body.get("reasoning")
             if isinstance(reasoning_cfg, dict):
                 if reasoning_cfg.get("enabled") is False:
@@ -2890,6 +2943,7 @@ def _retry_same_provider_sync(
     tools: Optional[list],
     effective_timeout: float,
     effective_extra_body: dict,
+    effective_service_tier: Optional[str],
 ) -> Any:
     if task == "vision":
         _, retry_client, retry_model = resolve_vision_provider_client(
@@ -2923,6 +2977,7 @@ def _retry_same_provider_sync(
         tools=tools,
         timeout=effective_timeout,
         extra_body=effective_extra_body,
+        service_tier=effective_service_tier,
         base_url=retry_base or resolved_base_url,
     )
     if _is_anthropic_compat_endpoint(resolved_provider, retry_base):
@@ -2947,6 +3002,7 @@ async def _retry_same_provider_async(
     tools: Optional[list],
     effective_timeout: float,
     effective_extra_body: dict,
+    effective_service_tier: Optional[str],
 ) -> Any:
     if task == "vision":
         _, retry_client, retry_model = resolve_vision_provider_client(
@@ -2980,6 +3036,7 @@ async def _retry_same_provider_async(
         tools=tools,
         timeout=effective_timeout,
         extra_body=effective_extra_body,
+        service_tier=effective_service_tier,
         base_url=retry_base or resolved_base_url,
     )
     if _is_anthropic_compat_endpoint(resolved_provider, retry_base):
@@ -5040,6 +5097,14 @@ def _get_task_extra_body(task: str) -> Dict[str, Any]:
     return {}
 
 
+def _get_task_service_tier(task: str) -> Optional[str]:
+    """Read auxiliary.<task>.service_tier and normalize it for request use."""
+    if not task:
+        return None
+    task_config = _get_auxiliary_task_config(task)
+    return _normalize_aux_service_tier(task_config.get("service_tier"))
+
+
 # ---------------------------------------------------------------------------
 # Anthropic-compatible endpoint detection + image block conversion
 # ---------------------------------------------------------------------------
@@ -5155,6 +5220,7 @@ def _build_call_kwargs(
     tools: Optional[list] = None,
     timeout: float = 30.0,
     extra_body: Optional[dict] = None,
+    service_tier: Optional[str] = None,
     base_url: Optional[str] = None,
 ) -> dict:
     """Build kwargs for .chat.completions.create() with model/provider adjustments."""
@@ -5224,6 +5290,10 @@ def _build_call_kwargs(
             _deduped.append(_t)
         kwargs["tools"] = _deduped
 
+    resolved_service_tier = _aux_service_tier_for_model(model, service_tier)
+    if resolved_service_tier:
+        kwargs["service_tier"] = resolved_service_tier
+
     # Provider-specific extra_body
     merged_extra = dict(extra_body or {})
     if provider == "nous":
@@ -5279,6 +5349,7 @@ def call_llm(
     tools: list = None,
     timeout: float = None,
     extra_body: dict = None,
+    service_tier: Optional[str] = None,
 ) -> Any:
     """Centralized synchronous LLM call.
 
@@ -5297,6 +5368,7 @@ def call_llm(
         tools: Tool definitions (for function calling).
         timeout: Request timeout in seconds (None = read from auxiliary.{task}.timeout config).
         extra_body: Additional request body fields.
+        service_tier: Optional fast/priority override ("fast"/"priority" -> service_tier="priority" when supported).
 
     Returns:
         Response object with .choices[0].message.content
@@ -5308,6 +5380,11 @@ def call_llm(
         task, provider, model, base_url, api_key)
     effective_extra_body = _get_task_extra_body(task)
     effective_extra_body.update(extra_body or {})
+    effective_service_tier = (
+        _normalize_aux_service_tier(service_tier)
+        if service_tier is not None
+        else _get_task_service_tier(task)
+    )
 
     if task == "vision":
         effective_provider, client, final_model = resolve_vision_provider_client(
@@ -5383,6 +5460,7 @@ def call_llm(
         resolved_provider, final_model, messages,
         temperature=temperature, max_tokens=max_tokens,
         tools=tools, timeout=effective_timeout, extra_body=effective_extra_body,
+        service_tier=effective_service_tier,
         base_url=_base_info or resolved_base_url)
 
     # Convert image blocks for Anthropic-compatible endpoints (e.g. MiniMax)
@@ -5580,6 +5658,7 @@ def call_llm(
                     tools=tools,
                     effective_timeout=effective_timeout,
                     effective_extra_body=effective_extra_body,
+                    effective_service_tier=effective_service_tier,
                 )
 
         # ── Same-provider credential-pool recovery ─────────────────────
@@ -5622,6 +5701,7 @@ def call_llm(
                         tools=tools,
                         effective_timeout=effective_timeout,
                         effective_extra_body=effective_extra_body,
+                        effective_service_tier=effective_service_tier,
                     )
                 except Exception as retry2_err:
                     # The rotated key also hit a quota/auth wall.  Mark it
@@ -5713,6 +5793,7 @@ def call_llm(
                     temperature=temperature, max_tokens=max_tokens,
                     tools=tools, timeout=effective_timeout,
                     extra_body=effective_extra_body,
+                    service_tier=effective_service_tier,
                     base_url=str(getattr(fb_client, "base_url", "") or ""))
                 return _validate_llm_response(
                     fb_client.chat.completions.create(**fb_kwargs), task)
@@ -5808,6 +5889,7 @@ async def async_call_llm(
     tools: list = None,
     timeout: float = None,
     extra_body: dict = None,
+    service_tier: Optional[str] = None,
 ) -> Any:
     """Centralized asynchronous LLM call.
 
@@ -5817,6 +5899,11 @@ async def async_call_llm(
         task, provider, model, base_url, api_key)
     effective_extra_body = _get_task_extra_body(task)
     effective_extra_body.update(extra_body or {})
+    effective_service_tier = (
+        _normalize_aux_service_tier(service_tier)
+        if service_tier is not None
+        else _get_task_service_tier(task)
+    )
 
     if task == "vision":
         effective_provider, client, final_model = resolve_vision_provider_client(
@@ -5878,6 +5965,7 @@ async def async_call_llm(
         resolved_provider, final_model, messages,
         temperature=temperature, max_tokens=max_tokens,
         tools=tools, timeout=effective_timeout, extra_body=effective_extra_body,
+        service_tier=effective_service_tier,
         base_url=_client_base or resolved_base_url)
 
     # Convert image blocks for Anthropic-compatible endpoints (e.g. MiniMax)
@@ -6058,6 +6146,7 @@ async def async_call_llm(
                     tools=tools,
                     effective_timeout=effective_timeout,
                     effective_extra_body=effective_extra_body,
+                    effective_service_tier=effective_service_tier,
                 )
 
         # ── Same-provider credential-pool recovery (mirrors sync) ─────
@@ -6095,6 +6184,7 @@ async def async_call_llm(
                         tools=tools,
                         effective_timeout=effective_timeout,
                         effective_extra_body=effective_extra_body,
+                        effective_service_tier=effective_service_tier,
                     )
                 except Exception as retry2_err:
                     if (_is_payment_error(retry2_err) or _is_auth_error(retry2_err)
@@ -6156,6 +6246,7 @@ async def async_call_llm(
                     temperature=temperature, max_tokens=max_tokens,
                     tools=tools, timeout=effective_timeout,
                     extra_body=effective_extra_body,
+                    service_tier=effective_service_tier,
                     base_url=str(getattr(fb_client, "base_url", "") or ""))
                 # Convert sync fallback client to async
                 async_fb, async_fb_model = _to_async_client(

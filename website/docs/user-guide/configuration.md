@@ -984,6 +984,8 @@ auxiliary:
     base_url: ""               # Custom OpenAI-compatible endpoint (overrides provider)
     api_key: ""                # API key for base_url (falls back to OPENAI_API_KEY)
     timeout: 120               # seconds — LLM API call timeout; vision payloads need generous timeout
+    extra_body: {}             # Provider-specific request fields for this auxiliary call
+    service_tier: ""           # Optional: "fast"/"priority" requests Priority Processing when supported
     download_timeout: 30       # seconds — image HTTP download; increase for slow connections
 
   # Web page summarization + browser page text extraction
@@ -993,6 +995,8 @@ auxiliary:
     base_url: ""
     api_key: ""
     timeout: 360               # seconds (6min) — per-attempt LLM summarization
+    extra_body: {}
+    service_tier: ""           # ""/"normal" = default; "fast"/"priority" = priority when supported
 
   # Dangerous command approval classifier
   approval:
@@ -1013,6 +1017,8 @@ auxiliary:
   # Context compression timeout (separate from compression.* config)
   compression:
     timeout: 120               # seconds — compression summarizes long conversations, needs more time
+    extra_body: {}
+    service_tier: ""           # Optional per-task fast/priority processing
     # fallback_chain:           # Optional — providers to try on rate-limit / connectivity failure
     #   - provider: nous
     #     model: deepseek/deepseek-chat
@@ -1117,6 +1123,30 @@ auxiliary:
 ```
 
 The shape mirrors what OpenRouter accepts in the chat completions request body. Hermes forwards the entire `extra_body` verbatim, so any other OpenRouter request-body field documented at [openrouter.ai/docs](https://openrouter.ai/docs) works the same way.
+
+### Codex auxiliary reasoning & Priority Processing
+
+When an auxiliary task uses `provider: "openai-codex"` (or the `codex` alias), Hermes routes the chat-completions-style auxiliary call through the Codex Responses adapter. That adapter intentionally does **not** forward arbitrary `extra_body` keys wholesale; it recognizes selected fields and promotes them to Responses API top-level kwargs:
+
+| Config shape | Codex Responses request |
+|--------------|-------------------------|
+| `extra_body.reasoning.effort: low` | `reasoning={"effort": "low", "summary": "auto"}` plus `include=["reasoning.encrypted_content"]` |
+| `extra_body.reasoning.enabled: false` | Omits `reasoning` / `include` |
+| `extra_body.service_tier: priority` | `service_tier="priority"`, only when the selected model supports OpenAI Priority Processing |
+| `service_tier: fast` or `service_tier: priority` | Same as above, but preferred because it is a first-class Hermes config key |
+
+```yaml
+auxiliary:
+  web_extract:
+    provider: openai-codex
+    model: gpt-5.5
+    service_tier: fast          # normalized to Responses service_tier="priority"
+    extra_body:
+      reasoning:
+        effort: low
+```
+
+`service_tier` is gated with the same model allowlist used by `/fast` for the main chat model. Hermes sends it for supported OpenAI-family models such as `gpt-5.5`, and omits it for Codex-series model IDs such as `gpt-5-codex` because those backend routes reject the parameter.
 
 ### Changing the Vision Model
 

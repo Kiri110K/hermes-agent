@@ -548,6 +548,94 @@ class TestBuildCodexClient:
         assert mock_openai.call_count == 2
 
 
+class _FakeCodexStream:
+    def close(self):
+        pass
+
+
+class _FakeCodexResponses:
+    def __init__(self):
+        self.kwargs = None
+
+    def create(self, **kwargs):
+        self.kwargs = kwargs
+        return _FakeCodexStream()
+
+
+class _FakeCodexClient:
+    def __init__(self):
+        self.responses = _FakeCodexResponses()
+
+
+def _patch_codex_aux_consumer(monkeypatch):
+    import agent.codex_runtime as rt
+
+    def fake_consume(_stream, model=None, on_event=None):
+        return SimpleNamespace(
+            output=[SimpleNamespace(
+                type="message",
+                content=[SimpleNamespace(type="output_text", text="ok")],
+            )],
+            usage=None,
+        )
+
+    monkeypatch.setattr(rt, "_consume_codex_event_stream", fake_consume)
+
+
+class TestCodexCompletionsAdapterServiceTier:
+    def test_promotes_extra_body_service_tier_for_supported_model(self, monkeypatch):
+        _patch_codex_aux_consumer(monkeypatch)
+        fake = _FakeCodexClient()
+        adapter = _CodexCompletionsAdapter(fake, "gpt-5.5")
+
+        adapter.create(
+            model="gpt-5.5",
+            messages=[{"role": "user", "content": "hi"}],
+            extra_body={"service_tier": "priority"},
+        )
+
+        kwargs = fake.responses.kwargs
+        assert kwargs is not None
+        assert kwargs["service_tier"] == "priority"
+
+    def test_omits_extra_body_service_tier_for_codex_series_model(self, monkeypatch):
+        _patch_codex_aux_consumer(monkeypatch)
+        fake = _FakeCodexClient()
+        adapter = _CodexCompletionsAdapter(fake, "gpt-5-codex")
+
+        adapter.create(
+            model="gpt-5-codex",
+            messages=[{"role": "user", "content": "hi"}],
+            extra_body={"service_tier": "priority"},
+        )
+
+        kwargs = fake.responses.kwargs
+        assert kwargs is not None
+        assert "service_tier" not in kwargs
+
+    def test_preserves_reasoning_when_promoting_service_tier(self, monkeypatch):
+        _patch_codex_aux_consumer(monkeypatch)
+        fake = _FakeCodexClient()
+        adapter = _CodexCompletionsAdapter(fake, "gpt-5.5")
+
+        adapter.create(
+            model="gpt-5.5",
+            messages=[{"role": "user", "content": "hi"}],
+            extra_body={
+                "reasoning": {"effort": "high"},
+                "service_tier": "fast",
+            },
+        )
+
+        kwargs = fake.responses.kwargs
+        assert kwargs is not None
+        assert kwargs["service_tier"] == "priority"
+        assert kwargs["reasoning"] == {
+            "effort": "high",
+            "summary": "auto",
+        }
+
+
 class TestResolveProviderClientUniversalModelFallback:
     """resolve_provider_client() picks a sensible model when callers pass none (#31845).
 
@@ -2359,6 +2447,357 @@ class TestAuxiliaryTaskExtraBody:
         kwargs = client.chat.completions.create.call_args.kwargs
         assert kwargs["extra_body"]["enable_thinking"] is True
 
+
+class TestAuxiliaryTaskServiceTier:
+    def test_build_call_kwargs_adds_service_tier_for_supported_openai_model(self):
+        kwargs = _build_call_kwargs(
+            provider="openai-codex",
+            model="gpt-5.5",
+            messages=[{"role": "user", "content": "hello"}],
+            service_tier="priority",
+        )
+
+        assert kwargs["service_tier"] == "priority"
+
+    def test_build_call_kwargs_omits_service_tier_for_codex_series_model(self):
+        kwargs = _build_call_kwargs(
+            provider="openai-codex",
+            model="gpt-5-codex",
+            messages=[{"role": "user", "content": "hello"}],
+            service_tier="priority",
+        )
+
+        assert "service_tier" not in kwargs
+
+    def test_sync_call_reads_task_service_tier_from_config(self):
+        client = MagicMock()
+        client.base_url = "https://chatgpt.com/backend-api/codex"
+        response = MagicMock()
+        client.chat.completions.create.return_value = response
+
+        config = {
+            "auxiliary": {
+                "web_extract": {
+                    "provider": "openai-codex",
+                    "model": "gpt-5.5",
+                    "service_tier": "fast",
+                }
+            }
+        }
+
+        with patch("hermes_cli.config.load_config", return_value=config), patch(
+            "agent.auxiliary_client._get_cached_client",
+            return_value=(client, "gpt-5.5"),
+        ):
+            result = call_llm(
+                task="web_extract",
+                messages=[{"role": "user", "content": "hello"}],
+            )
+
+        assert result is response
+        kwargs = client.chat.completions.create.call_args.kwargs
+        assert kwargs["service_tier"] == "priority"
+
+    @pytest.mark.asyncio
+    async def test_async_call_reads_task_service_tier_from_config(self):
+        client = MagicMock()
+        client.base_url = "https://chatgpt.com/backend-api/codex"
+        response = MagicMock()
+        client.chat.completions.create = AsyncMock(return_value=response)
+
+        config = {
+            "auxiliary": {
+                "web_extract": {
+                    "provider": "openai-codex",
+                    "model": "gpt-5.5",
+                    "service_tier": "priority",
+                }
+            }
+        }
+
+        with patch("hermes_cli.config.load_config", return_value=config), patch(
+            "agent.auxiliary_client._get_cached_client",
+            return_value=(client, "gpt-5.5"),
+        ):
+            result = await async_call_llm(
+                task="web_extract",
+                messages=[{"role": "user", "content": "hello"}],
+            )
+
+        assert result is response
+        kwargs = client.chat.completions.create.call_args.kwargs
+        assert kwargs["service_tier"] == "priority"
+
+    def test_sync_auth_refresh_retry_preserves_service_tier(self):
+        class _Auth401(Exception):
+            status_code = 401
+
+        stale_client = MagicMock()
+        stale_client.base_url = "https://chatgpt.com/backend-api/codex"
+        stale_client.chat.completions.create.side_effect = _Auth401("expired codex token")
+
+        fresh_client = MagicMock()
+        fresh_client.base_url = "https://chatgpt.com/backend-api/codex"
+        response = MagicMock()
+        fresh_client.chat.completions.create.return_value = response
+
+        config = {
+            "auxiliary": {
+                "web_extract": {
+                    "provider": "openai-codex",
+                    "model": "gpt-5.5",
+                    "service_tier": "fast",
+                }
+            }
+        }
+
+        with patch("hermes_cli.config.load_config", return_value=config), patch(
+            "agent.auxiliary_client._get_cached_client",
+            side_effect=[(stale_client, "gpt-5.5"), (fresh_client, "gpt-5.5")],
+        ), patch(
+            "agent.auxiliary_client._refresh_provider_credentials", return_value=True,
+        ), patch(
+            "agent.auxiliary_client._validate_llm_response",
+            side_effect=lambda resp, _task: resp,
+        ):
+            result = call_llm(
+                task="web_extract",
+                messages=[{"role": "user", "content": "hello"}],
+            )
+
+        assert result is response
+        retry_kwargs = fresh_client.chat.completions.create.call_args.kwargs
+        assert retry_kwargs["service_tier"] == "priority"
+
+    @pytest.mark.asyncio
+    async def test_async_auth_refresh_retry_preserves_service_tier(self):
+        class _Auth401(Exception):
+            status_code = 401
+
+        stale_client = MagicMock()
+        stale_client.base_url = "https://chatgpt.com/backend-api/codex"
+        stale_client.chat.completions.create = AsyncMock(side_effect=_Auth401("expired codex token"))
+
+        fresh_client = MagicMock()
+        fresh_client.base_url = "https://chatgpt.com/backend-api/codex"
+        response = MagicMock()
+        fresh_client.chat.completions.create = AsyncMock(return_value=response)
+
+        config = {
+            "auxiliary": {
+                "web_extract": {
+                    "provider": "openai-codex",
+                    "model": "gpt-5.5",
+                    "service_tier": "priority",
+                }
+            }
+        }
+
+        with patch("hermes_cli.config.load_config", return_value=config), patch(
+            "agent.auxiliary_client._get_cached_client",
+            side_effect=[(stale_client, "gpt-5.5"), (fresh_client, "gpt-5.5")],
+        ), patch(
+            "agent.auxiliary_client._refresh_provider_credentials", return_value=True,
+        ), patch(
+            "agent.auxiliary_client._validate_llm_response",
+            side_effect=lambda resp, _task: resp,
+        ):
+            result = await async_call_llm(
+                task="web_extract",
+                messages=[{"role": "user", "content": "hello"}],
+            )
+
+        assert result is response
+        retry_kwargs = fresh_client.chat.completions.create.call_args.kwargs
+        assert retry_kwargs["service_tier"] == "priority"
+
+    def test_sync_pool_rotation_retry_preserves_service_tier(self):
+        class _Auth401(Exception):
+            status_code = 401
+
+        stale_client = MagicMock()
+        stale_client.base_url = "https://chatgpt.com/backend-api/codex"
+        setattr(stale_client, "api_key", "stale-key")
+        stale_client.chat.completions.create.side_effect = _Auth401("expired pooled codex key")
+
+        fresh_client = MagicMock()
+        fresh_client.base_url = "https://chatgpt.com/backend-api/codex"
+        response = MagicMock()
+        fresh_client.chat.completions.create.return_value = response
+
+        config = {
+            "auxiliary": {
+                "web_extract": {
+                    "provider": "openai-codex",
+                    "model": "gpt-5.5",
+                    "service_tier": "fast",
+                }
+            }
+        }
+
+        with patch("hermes_cli.config.load_config", return_value=config), patch(
+            "agent.auxiliary_client._get_cached_client",
+            side_effect=[(stale_client, "gpt-5.5"), (fresh_client, "gpt-5.5")],
+        ), patch(
+            "agent.auxiliary_client._refresh_provider_credentials", return_value=False,
+        ), patch(
+            "agent.auxiliary_client._recoverable_pool_provider", return_value="openai-codex",
+        ), patch(
+            "agent.auxiliary_client._recover_provider_pool", return_value=True,
+        ), patch(
+            "agent.auxiliary_client._validate_llm_response",
+            side_effect=lambda resp, _task: resp,
+        ):
+            result = call_llm(
+                task="web_extract",
+                messages=[{"role": "user", "content": "hello"}],
+            )
+
+        assert result is response
+        retry_kwargs = fresh_client.chat.completions.create.call_args.kwargs
+        assert retry_kwargs["service_tier"] == "priority"
+
+    @pytest.mark.asyncio
+    async def test_async_pool_rotation_retry_preserves_service_tier(self):
+        class _Auth401(Exception):
+            status_code = 401
+
+        stale_client = MagicMock()
+        stale_client.base_url = "https://chatgpt.com/backend-api/codex"
+        setattr(stale_client, "api_key", "stale-key")
+        stale_client.chat.completions.create = AsyncMock(side_effect=_Auth401("expired pooled codex key"))
+
+        fresh_client = MagicMock()
+        fresh_client.base_url = "https://chatgpt.com/backend-api/codex"
+        response = MagicMock()
+        fresh_client.chat.completions.create = AsyncMock(return_value=response)
+
+        config = {
+            "auxiliary": {
+                "web_extract": {
+                    "provider": "openai-codex",
+                    "model": "gpt-5.5",
+                    "service_tier": "priority",
+                }
+            }
+        }
+
+        with patch("hermes_cli.config.load_config", return_value=config), patch(
+            "agent.auxiliary_client._get_cached_client",
+            side_effect=[(stale_client, "gpt-5.5"), (fresh_client, "gpt-5.5")],
+        ), patch(
+            "agent.auxiliary_client._refresh_provider_credentials", return_value=False,
+        ), patch(
+            "agent.auxiliary_client._recoverable_pool_provider", return_value="openai-codex",
+        ), patch(
+            "agent.auxiliary_client._recover_provider_pool", return_value=True,
+        ), patch(
+            "agent.auxiliary_client._validate_llm_response",
+            side_effect=lambda resp, _task: resp,
+        ):
+            result = await async_call_llm(
+                task="web_extract",
+                messages=[{"role": "user", "content": "hello"}],
+            )
+
+        assert result is response
+        retry_kwargs = fresh_client.chat.completions.create.call_args.kwargs
+        assert retry_kwargs["service_tier"] == "priority"
+
+    def test_sync_fallback_preserves_service_tier(self):
+        class _Payment402(Exception):
+            status_code = 402
+
+        primary_client = MagicMock()
+        primary_client.base_url = "https://chatgpt.com/backend-api/codex"
+        primary_client.chat.completions.create.side_effect = _Payment402("payment required")
+
+        fallback_client = MagicMock()
+        fallback_client.base_url = "https://chatgpt.com/backend-api/codex"
+        response = MagicMock()
+        fallback_client.chat.completions.create.return_value = response
+
+        config = {
+            "auxiliary": {
+                "web_extract": {
+                    "provider": "openai-codex",
+                    "model": "gpt-5.5",
+                    "service_tier": "fast",
+                }
+            }
+        }
+
+        with patch("hermes_cli.config.load_config", return_value=config), patch(
+            "agent.auxiliary_client._get_cached_client",
+            return_value=(primary_client, "gpt-5.5"),
+        ), patch(
+            "agent.auxiliary_client._recoverable_pool_provider", return_value=None,
+        ), patch(
+            "agent.auxiliary_client._try_configured_fallback_chain",
+            return_value=(fallback_client, "gpt-5.5", "openai-codex"),
+        ), patch(
+            "agent.auxiliary_client._validate_llm_response",
+            side_effect=lambda resp, _task: resp,
+        ):
+            result = call_llm(
+                task="web_extract",
+                messages=[{"role": "user", "content": "hello"}],
+            )
+
+        assert result is response
+        fallback_kwargs = fallback_client.chat.completions.create.call_args.kwargs
+        assert fallback_kwargs["service_tier"] == "priority"
+
+    @pytest.mark.asyncio
+    async def test_async_fallback_preserves_service_tier(self):
+        class _Payment402(Exception):
+            status_code = 402
+
+        primary_client = MagicMock()
+        primary_client.base_url = "https://chatgpt.com/backend-api/codex"
+        primary_client.chat.completions.create = AsyncMock(side_effect=_Payment402("payment required"))
+
+        fallback_client = MagicMock()
+        fallback_client.base_url = "https://chatgpt.com/backend-api/codex"
+        async_fallback_client = MagicMock()
+        async_fallback_client.chat.completions.create = AsyncMock(return_value={"ok": True})
+
+        config = {
+            "auxiliary": {
+                "web_extract": {
+                    "provider": "openai-codex",
+                    "model": "gpt-5.5",
+                    "service_tier": "priority",
+                }
+            }
+        }
+
+        with patch("hermes_cli.config.load_config", return_value=config), patch(
+            "agent.auxiliary_client._get_cached_client",
+            return_value=(primary_client, "gpt-5.5"),
+        ), patch(
+            "agent.auxiliary_client._recoverable_pool_provider", return_value=None,
+        ), patch(
+            "agent.auxiliary_client._try_configured_fallback_chain",
+            return_value=(fallback_client, "gpt-5.5", "openai-codex"),
+        ), patch(
+            "agent.auxiliary_client._to_async_client",
+            return_value=(async_fallback_client, "gpt-5.5"),
+        ), patch(
+            "agent.auxiliary_client._validate_llm_response",
+            side_effect=lambda resp, _task: resp,
+        ):
+            result = await async_call_llm(
+                task="web_extract",
+                messages=[{"role": "user", "content": "hello"}],
+            )
+
+        assert result == {"ok": True}
+        fallback_kwargs = async_fallback_client.chat.completions.create.call_args.kwargs
+        assert fallback_kwargs["service_tier"] == "priority"
+
+
+class TestAuxiliaryTaskExtraBodyWarnings:
     def test_no_warning_when_provider_is_custom(self, monkeypatch, caplog):
         """No warning when the provider is 'custom' — OPENAI_BASE_URL is expected."""
         import agent.auxiliary_client as mod
