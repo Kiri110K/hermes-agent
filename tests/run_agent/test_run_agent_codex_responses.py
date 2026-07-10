@@ -158,6 +158,29 @@ def _codex_commentary_message_response(text: str):
     )
 
 
+def _persisted_codex_message_item(
+    *texts: str,
+    item_id: str | None = "msg_commentary_1",
+    phase: str = "commentary",
+    status: str | None = "completed",
+    include_status: bool = True,
+):
+    item = {
+        "type": "message",
+        "role": "assistant",
+        "phase": phase,
+        "content": [
+            {"type": "output_text", "text": text}
+            for text in texts
+        ],
+    }
+    if item_id is not None:
+        item["id"] = item_id
+    if include_status:
+        item["status"] = status
+    return item
+
+
 def _codex_ack_message_response(text: str):
     return SimpleNamespace(
         output=[
@@ -673,6 +696,93 @@ def test_consume_codex_stream_routes_commentary_phase_deltas_to_reasoning(monkey
     assert reasoning_streamed == ["I’ll call the tool now."]
     assert response.output == [commentary_item, function_item]
     assert response.output_text == ""
+
+
+def test_run_conversation_streamed_codex_commentary_emits_once(monkeypatch):
+    agent = _build_agent(monkeypatch)
+    delivered = []
+    reasoning_deltas = []
+    setattr(
+        agent,
+        "interim_assistant_callback",
+        lambda text, *, already_streamed=False: delivered.append(
+            (text, already_streamed)
+        ),
+    )
+    setattr(agent, "reasoning_callback", reasoning_deltas.append)
+
+    commentary_text = "I’ll inspect the repository first."
+    commentary_item = SimpleNamespace(
+        type="message",
+        id="msg_stream_commentary",
+        role="assistant",
+        phase="commentary",
+        status="completed",
+        content=[SimpleNamespace(type="output_text", text=commentary_text)],
+    )
+    final_item = SimpleNamespace(
+        type="message",
+        id="msg_stream_final",
+        role="assistant",
+        phase="final_answer",
+        status="completed",
+        content=[SimpleNamespace(type="output_text", text="Streaming complete.")],
+    )
+    streams = [
+        _FakeCreateStream(
+            [
+                SimpleNamespace(type="response.created"),
+                SimpleNamespace(
+                    type="response.output_item.added",
+                    item=SimpleNamespace(type="message", phase="commentary"),
+                ),
+                SimpleNamespace(
+                    type="response.output_text.delta", delta=commentary_text
+                ),
+                SimpleNamespace(
+                    type="response.output_item.done", item=commentary_item
+                ),
+                SimpleNamespace(
+                    type="response.completed",
+                    response=SimpleNamespace(status="completed"),
+                ),
+            ]
+        ),
+        _FakeCreateStream(
+            [
+                SimpleNamespace(type="response.created"),
+                SimpleNamespace(
+                    type="response.output_item.added",
+                    item=SimpleNamespace(type="message", phase="final_answer"),
+                ),
+                SimpleNamespace(
+                    type="response.output_text.delta", delta="Streaming complete."
+                ),
+                SimpleNamespace(type="response.output_item.done", item=final_item),
+                SimpleNamespace(
+                    type="response.completed",
+                    response=SimpleNamespace(status="completed"),
+                ),
+            ]
+        ),
+    ]
+    client = SimpleNamespace(
+        responses=SimpleNamespace(create=lambda **kwargs: streams.pop(0))
+    )
+    monkeypatch.setattr(
+        agent,
+        "_interruptible_api_call",
+        lambda api_kwargs: agent._run_codex_stream(api_kwargs, client=client),
+    )
+
+    result = agent.run_conversation("analyze repo")
+
+    assert result["completed"] is True
+    assert result["final_response"] == "Streaming complete."
+    assert delivered == [(commentary_text, False)]
+    assert reasoning_deltas
+    assert set(reasoning_deltas) == {commentary_text}
+    assert streams == []
 
 
 def test_consume_codex_stream_keeps_final_answer_phase_deltas(monkeypatch):
@@ -1916,6 +2026,183 @@ def test_interim_commentary_is_not_marked_already_streamed_when_stream_callback_
     }
 
 
+def test_interim_emits_completed_codex_commentary_parts(monkeypatch):
+    agent = _build_agent(monkeypatch)
+    observed = []
+    agent.interim_assistant_callback = (
+        lambda text, *, already_streamed=False: observed.append(
+            (text, already_streamed)
+        )
+    )
+    item = _persisted_codex_message_item("First", item_id="msg_parts")
+    item["content"].extend(
+        [
+            {"type": "input_text", "text": " hidden"},
+            {"type": "text", "text": " second"},
+            {"type": "output_text", "text": 123},
+            "malformed-part",
+        ]
+    )
+
+    agent._emit_interim_assistant_message(
+        {"content": "", "codex_message_items": [item]}
+    )
+
+    assert observed == [("First second", False)]
+
+
+@pytest.mark.parametrize(
+    ("phase", "status", "include_status", "should_emit"),
+    [
+        ("commentary", "completed", True, True),
+        (" COMMENTARY ", "completed", True, True),
+        ("commentary", "in_progress", True, False),
+        ("commentary", "incomplete", True, False),
+        ("analysis", "completed", True, False),
+        ("final_answer", "completed", True, False),
+        ("commentary", None, False, True),
+    ],
+)
+def test_interim_codex_commentary_phase_and_status_gating(
+    monkeypatch, phase, status, include_status, should_emit
+):
+    agent = _build_agent(monkeypatch)
+    observed = []
+    agent.interim_assistant_callback = (
+        lambda text, *, already_streamed=False: observed.append(text)
+    )
+    item = _persisted_codex_message_item(
+        "public narration",
+        phase=phase,
+        status=status,
+        include_status=include_status,
+    )
+
+    agent._emit_interim_assistant_message(
+        {"content": "", "codex_message_items": [item]}
+    )
+
+    assert observed == (["public narration"] if should_emit else [])
+
+
+def test_interim_codex_commentary_ignores_malformed_items(monkeypatch):
+    agent = _build_agent(monkeypatch)
+    observed = []
+    agent.interim_assistant_callback = (
+        lambda text, *, already_streamed=False: observed.append(text)
+    )
+    malformed = _persisted_codex_message_item("ignored")
+    malformed["content"] = {"type": "output_text", "text": "not-a-list"}
+
+    agent._emit_interim_assistant_message(
+        {"content": "", "codex_message_items": [None, "bad", malformed]}
+    )
+
+    assert observed == []
+
+
+def test_interim_codex_commentary_dedupes_by_id_and_text(monkeypatch):
+    agent = _build_agent(monkeypatch)
+    observed = []
+    agent.interim_assistant_callback = (
+        lambda text, *, already_streamed=False: observed.append(text)
+    )
+
+    messages = [
+        _persisted_codex_message_item("first", item_id="msg_same"),
+        _persisted_codex_message_item("changed", item_id="msg_same"),
+        _persisted_codex_message_item("second", item_id="msg_other"),
+        _persisted_codex_message_item("idless", item_id=None),
+        _persisted_codex_message_item("idless", item_id=None),
+    ]
+    for item in messages:
+        agent._emit_interim_assistant_message(
+            {"content": "", "codex_message_items": [item]}
+        )
+
+    assert observed == ["first", "second", "idless"]
+
+
+def test_interim_codex_commentary_waits_for_completed_item(monkeypatch):
+    agent = _build_agent(monkeypatch)
+    observed = []
+    agent.interim_assistant_callback = (
+        lambda text, *, already_streamed=False: observed.append(text)
+    )
+
+    agent._emit_interim_assistant_message(
+        {
+            "content": "",
+            "codex_message_items": [
+                _persisted_codex_message_item(
+                    "partial", item_id="msg_transition", status="in_progress"
+                )
+            ],
+        }
+    )
+    agent._emit_interim_assistant_message(
+        {
+            "content": "",
+            "codex_message_items": [
+                _persisted_codex_message_item(
+                    "complete", item_id="msg_transition", status="completed"
+                )
+            ],
+        }
+    )
+
+    assert observed == ["complete"]
+
+
+def test_interim_emits_codex_commentary_and_content_separately(monkeypatch):
+    agent = _build_agent(monkeypatch)
+    observed = []
+    agent.interim_assistant_callback = (
+        lambda text, *, already_streamed=False: observed.append(
+            (text, already_streamed)
+        )
+    )
+    agent._current_streamed_assistant_text = "ordinary content"
+
+    agent._emit_interim_assistant_message(
+        {
+            "content": "ordinary content",
+            "codex_message_items": [
+                _persisted_codex_message_item("public narration")
+            ],
+        }
+    )
+
+    assert observed == [
+        ("public narration", False),
+        ("ordinary content", True),
+    ]
+
+
+def test_interim_codex_commentary_dedup_resets_each_user_turn(monkeypatch):
+    agent = _build_agent(monkeypatch)
+    observed = []
+    agent.interim_assistant_callback = (
+        lambda text, *, already_streamed=False: observed.append(text)
+    )
+    responses = [
+        _codex_commentary_message_response("same narration"),
+        _codex_message_response("first final"),
+        _codex_commentary_message_response("same narration"),
+        _codex_message_response("second final"),
+    ]
+    monkeypatch.setattr(
+        agent, "_interruptible_api_call", lambda api_kwargs: responses.pop(0)
+    )
+
+    first = agent.run_conversation("first task")
+    second = agent.run_conversation("second task")
+
+    assert first["final_response"] == "first final"
+    assert second["final_response"] == "second final"
+    assert observed == ["same narration", "same narration"]
+
+
 def test_interim_commentary_preserves_assistant_content(monkeypatch):
     """Interim commentary must not silently mutate assistant text containing
     literal <memory-context> markers — that's legitimate model output (docs,
@@ -2053,6 +2340,14 @@ def test_stream_delta_preserves_code_fence_newlines(monkeypatch):
 
 def test_run_conversation_codex_continues_after_commentary_phase_message(monkeypatch):
     agent = _build_agent(monkeypatch)
+    delivered = []
+    setattr(
+        agent,
+        "interim_assistant_callback",
+        lambda text, *, already_streamed=False: delivered.append(
+            (text, already_streamed)
+        ),
+    )
     responses = [
         _codex_commentary_message_response("I'll inspect the repo structure first."),
         _codex_tool_call_response(),
@@ -2076,6 +2371,9 @@ def test_run_conversation_codex_continues_after_commentary_phase_message(monkeyp
 
     assert result["completed"] is True
     assert result["final_response"] == "Architecture summary complete."
+    assert delivered == [
+        ("I'll inspect the repo structure first.", False),
+    ]
     commentary_messages = [
         msg for msg in result["messages"]
         if msg.get("role") == "assistant" and msg.get("finish_reason") == "incomplete"

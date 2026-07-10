@@ -351,6 +351,30 @@ def _safe_session_filename_component(session_id: str) -> str:
     return f"{sanitized}_{digest}"
 
 
+def _extract_codex_commentary_text(item: Dict[str, Any]) -> str:
+    """Extract visible text from a persisted Codex Responses message item.
+
+    ``codex_message_items`` contain plain dictionaries rather than the SDK
+    objects handled by ``agent.codex_responses_adapter``. Keep this extractor
+    deliberately narrow: only visible text parts are eligible for interim
+    delivery, in their original order.
+    """
+    content = item.get("content")
+    if not isinstance(content, list):
+        return ""
+
+    chunks: List[str] = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") not in {"output_text", "text"}:
+            continue
+        text = part.get("text")
+        if isinstance(text, str) and text:
+            chunks.append(text)
+    return "".join(chunks).strip()
+
+
 class _StreamErrorEvent(Exception):
     """Synthesized provider error surfaced from a Responses ``error`` SSE frame.
 
@@ -4667,6 +4691,60 @@ class AIAgent:
         cb = getattr(self, "interim_assistant_callback", None)
         if cb is None or not isinstance(assistant_msg, dict):
             return
+
+        # Codex Responses keeps user-facing narration in completed
+        # ``phase=commentary`` message items while normalized assistant content
+        # remains empty. Bridge only that explicit public phase to the existing
+        # interim callback. ``phase=analysis`` shares the reasoning field but is
+        # intentionally excluded because it can contain hidden chain-of-thought.
+        codex_message_items = assistant_msg.get("codex_message_items")
+        if isinstance(codex_message_items, list):
+            emitted_keys = getattr(self, "_emitted_interim_commentary_keys", None)
+            if not isinstance(emitted_keys, set):
+                emitted_keys = set()
+                self._emitted_interim_commentary_keys = emitted_keys
+
+            for item in codex_message_items:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") != "message" or item.get("role") != "assistant":
+                    continue
+                phase = str(item.get("phase") or "").strip().lower()
+                if phase != "commentary":
+                    continue
+                # The normalizer canonicalizes absent/unknown statuses to
+                # ``completed``. Preserve that default for defensive hand-built
+                # messages while never publishing explicit partial items.
+                status = str(item.get("status") or "completed").strip().lower()
+                if status != "completed":
+                    continue
+
+                visible_commentary = self._strip_think_blocks(
+                    _extract_codex_commentary_text(item)
+                ).strip()
+                if not visible_commentary or visible_commentary == "(empty)":
+                    continue
+
+                item_id = item.get("id")
+                if isinstance(item_id, str) and item_id.strip():
+                    dedup_key = ("id", item_id.strip())
+                else:
+                    dedup_key = ("text", visible_commentary)
+                if dedup_key in emitted_keys:
+                    continue
+
+                # Interim delivery is best-effort. Record the attempt before
+                # invoking the callback so a transient display failure cannot
+                # produce retry spam on every continuation response.
+                emitted_keys.add(dedup_key)
+                already_streamed = self._interim_content_was_streamed(
+                    visible_commentary
+                )
+                try:
+                    cb(visible_commentary, already_streamed=already_streamed)
+                except Exception:
+                    logger.debug("interim_assistant_callback error", exc_info=True)
+
         content = assistant_msg.get("content")
         visible = self._strip_think_blocks(content or "").strip()
         if not visible or visible == "(empty)":
